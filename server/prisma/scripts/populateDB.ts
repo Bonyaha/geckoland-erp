@@ -14,10 +14,7 @@ import {
   mapDbCsvToProduct,
 } from '../../src/utils/helpers/mapCsvProductToEnriched'
 
-import { mapPromProductToEnriched } from '../../src/utils/helpers/mapPromProductToEnriched'
-
 import type {
-  EnrichedProductData,
   PromProductData,
   RozetkaProductData,
 } from '../../src/types/products'
@@ -318,14 +315,10 @@ function enrichProductsWithMarketplaces(
 
         result.promQuantity = normalizeQuantity(promProduct.stockQuantity)
 
-        const group = promProduct.categoryData?.group
+        const promCategory = promProduct.categoryData?.prom
 
-        const categoryId = group?.id ?? promProduct.categoryData?.id
-
-        const categoryName =
-          group?.name_multilang?.uk ??
-          group?.name ??
-          promProduct.categoryData?.caption
+        const categoryId = promCategory?.id
+        const categoryName = promCategory?.name
 
         if (categoryId && categoryName) {
           result.categoryData = mergeCategoryData(result.categoryData, 'prom', {
@@ -771,7 +764,9 @@ async function populateProductsFromPromAPI(): Promise<void> {
     throw new Error('Rozetka API returned zero products. Import cancelled.')
   }
 
-  const products = promProducts.map(mapPromProductToEnriched)
+   const products: ProductRecord[] = promProducts.map((product) => ({
+     ...product,
+   }))
 
   await synchronizeProducts(
     products,

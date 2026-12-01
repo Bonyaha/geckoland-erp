@@ -163,11 +163,15 @@ PromProductData[]
       needsSync: false,
       needsPromSync: false,
       needsRozetkaSync: false,
-      categoryData: {
-        id: product.category?.id || null,
-        caption: product.category?.caption || null,
-        group: product.group || null,
-      },
+      categoryData: product.group?.id
+        ? {
+            prom: {
+              id: product.group.id,
+              name:
+                product.group.name_multilang?.uk ?? product.group.name ?? '',
+            },
+          }
+        : undefined,
       measureUnit: product.measure_unit || 'шт.',
       rozetkaQuantity: null,
       lastRozetkaSync: null,
