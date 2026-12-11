@@ -14,6 +14,7 @@ gmail-token.json
 
 # Log files
 logs/*.log
+logs/*.jsonl
 
 # Runtime cache and token storage
 src/storage/
