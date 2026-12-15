@@ -436,7 +436,7 @@ class ProductService {
     productId: string,
     updates: ProductUpdateParams,
     promId: string | null,
-  rozetkaItemId: string | null,
+    rozetkaItemId: string | null,
     targetMarketplace?: TargetMarketplace,
     rozetkaActive: boolean = true,
   ): Promise<void> {

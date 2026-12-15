@@ -19,7 +19,6 @@ import {
   BatchProductUpdateResult,
   ProductSyncResult,
 } from '../../types/products'
-
 /**
  * Get products with optional search filtering
  * @route GET /api/products

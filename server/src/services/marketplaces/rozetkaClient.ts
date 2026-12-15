@@ -12,6 +12,8 @@ import type {
 } from '../../types/marketplaces'
 import gmailLogger from '../../utils/gmailLogger'
 
+const ROZETKA_IS_IGNORE_CHECK = false
+
 /**
  * ============ PRODUCT LOGIC ===============
  */
@@ -57,8 +59,7 @@ export const getProductQuantity = async (
 // Function to update a single Rozetka product
 export const updateRozetkaProduct = async (
   productId: string,
-  updates: RozetkaUpdateParams,
-  options: { isIgnoreCheck?: boolean } = {}
+  updates: RozetkaUpdateParams
 ) => {
   try {
     const accessToken = await rozetkaTokenManager.getValidToken()
@@ -80,7 +81,7 @@ export const updateRozetkaProduct = async (
     }
 
     const requestBody = {
-      isIgnoreCheck: options.isIgnoreCheck || true,
+      isIgnoreCheck: ROZETKA_IS_IGNORE_CHECK,
       items: [item],
     }
 
@@ -109,7 +110,6 @@ export const updateRozetkaProduct = async (
 // Updated function to handle multiple products at once (more efficient)
 export const updateMultipleRozetkaProducts = async (
   products: RozetkaBatchUpdate[],
-  options: { isIgnoreCheck?: boolean } = {}
 ) => {
   try {
     const accessToken = await rozetkaTokenManager.getValidToken()
@@ -120,7 +120,7 @@ export const updateMultipleRozetkaProducts = async (
     }
 
     const requestBody = {
-      isIgnoreCheck: options.isIgnoreCheck || false,
+      isIgnoreCheck: ROZETKA_IS_IGNORE_CHECK,
       items: products.map(({ productId, updates }) => {
         const item: RozetkaProductUpdate = {
           item_id: parseInt(productId),
