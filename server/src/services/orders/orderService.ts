@@ -12,7 +12,7 @@ import { RozetkaClient, type RozetkaOrder } from '../marketplaces/rozetkaClient'
 import { nanoid } from 'nanoid'
 import { ErrorFactory, AppError } from '../../middleware/errorHandler'
 import SalesService from '../sales/salesService'
-import { syncInventoryAdjustment } from '../marketplaces/sync/syncMarketplaces'
+import { pushInventoryToMarketplaces, syncInventoryAdjustment } from '../marketplaces/sync/syncMarketplaces'
 import clientService from '../clients/clientService'
 import { OrderItemForSync } from '../../types/orders'
 
@@ -38,6 +38,8 @@ import {
   mapToPaymentOption,
   mapToPaymentStatus,
 } from '../../types/orders'
+
+import type { ProductSyncEntry } from '../../types/marketplaces'
 
 class OrderService {
   private promClient: PromClient
@@ -699,31 +701,24 @@ class OrderService {
     const normalizedOrderData = this.normalizeOrderData(prismaOrderData)
 
     // Save with normalized data
-    const order = await prisma.orders.create({
-      data: normalizedOrderData,
-      include: { orderItems: true },
-    })
+        const entries = await prisma.$transaction(async (tx) => {
+          const createdOrder = await tx.orders.create({
+            data: normalizedOrderData,
+            include: { orderItems: true },
+          })
+          const itemsToDeduct: OrderItemForSync[] = createdOrder.orderItems.map(
+            (i) => ({ productId: i.productId, quantity: i.quantity }),
+          )
+          return syncInventoryAdjustment(itemsToDeduct, 'prom', tx)
+        })
 
-    console.log(
-      `Created order ${orderId} from Prom with ${order.orderItems.length} items`,
-    )
-
-    // Inventory sync for Prom orders (currently disabled — enable when ready)
-    /*const itemsToDeduct: OrderItemForSync[] = order.orderItems.map((item) => ({
-        productId: item.sku || item.externalProductId,
-        quantity: item.quantity,
-      }))
-
-      //for now disable automatic sync
-     try {
-         await syncInventoryAdjustment(itemsToDeduct, 'prom')  
-        console.log(`✅ Inventory adjusted after Prom order ${orderId}`)
-      } catch (syncError) {
-        console.error(
-          `❌ Failed to adjust inventory for order ${orderId}:`,
-          syncError
+        console.log(
+          `Created order ${orderId} from Prom with ${orderItems.length} items`,
         )
-      } */
+
+        pushInventoryToMarketplaces(entries, 'prom').catch((err) =>
+          console.error('❌ Marketplace push failed:', err),
+        )
 
     return {
       orderId,
@@ -895,30 +890,24 @@ class OrderService {
     // 2. Normalize before saving
     const normalizedOrderData = this.normalizeOrderData(prismaOrderData)
     // 3. Save with normalized data
-    const order = await prisma.orders.create({
-      data: normalizedOrderData,
-      include: { orderItems: true },
-    })
+        const entries = await prisma.$transaction(async (tx) => {
+          const createdOrder = await tx.orders.create({
+            data: normalizedOrderData,
+            include: { orderItems: true },
+          })
+          const itemsToDeduct: OrderItemForSync[] = createdOrder.orderItems.map(
+            (i) => ({ productId: i.productId, quantity: i.quantity }),
+          )
+          return syncInventoryAdjustment(itemsToDeduct, 'rozetka', tx)
+        })
 
-    console.log(
-      `Created order ${orderId} from Rozetka with ${order.orderItems.length} items`,
-    )
-
-    // Inventory sync for Rozetka orders (currently disabled — enable when ready)
-    /* const itemsToDeduct: OrderItemForSync[] = order.orderItems.map((item) => ({
-        productId: item.sku || item.externalProductId,
-        quantity: item.quantity,
-      }))
-
-       try {
-          await syncInventoryAdjustment(itemsToDeduct, 'rozetka')
-        console.log(`✅ Inventory adjusted after after Rozetka order ${orderId}`) 
-      } catch (syncError) {
-        console.error(
-          `❌ Failed to adjust inventory for order ${orderId}:`,
-          syncError
+        console.log(
+          `Created order ${orderId} from Rozetka with ${orderItems.length} items`,
         )
-      }*/
+
+        pushInventoryToMarketplaces(entries, 'rozetka').catch((err) =>
+          console.error('❌ Marketplace push failed:', err),
+        )
 
     return {
       orderId,
@@ -1155,30 +1144,24 @@ class OrderService {
     const prismaOrderData = this.convertBaseOrderToPrisma(baseOrderData)
     const normalizedOrderData = this.normalizeOrderData(prismaOrderData)
 
-    const order = await prisma.orders.create({
-      data: normalizedOrderData,
-      include: { orderItems: true },
+    const entries = await prisma.$transaction(async (tx) => {
+      const createdOrder = await tx.orders.create({
+        data: normalizedOrderData,
+        include: { orderItems: true },
+      })
+      const itemsToDeduct: OrderItemForSync[] = createdOrder.orderItems.map(
+        (i) => ({
+          productId: i.productId,
+          quantity: i.quantity,
+        }),
+      )
+      return syncInventoryAdjustment(itemsToDeduct, 'crm', tx)
     })
 
-    /* console.log(
-      `Created order ${orderId} from CRM with ${order.orderItems.length} items`,
-    ) */
-
-    // Deduct stock for all items in the new CRM order
-    const itemsToDeduct: OrderItemForSync[] = order.orderItems.map((item) => ({
-      productId: item.productId,
-      quantity: item.quantity,
-    }))
-
-    try {
-      await syncInventoryAdjustment(itemsToDeduct, 'crm')
-      //console.log(`✅ Inventory adjusted after CRM order ${orderId} ${orderId}`)
-    } catch (syncError) {
-      console.error(
-        `❌ Failed to adjust inventory for order ${orderId}:`,
-        syncError,
-      )
-    }
+    // After commit. Fire-and-forget, like your existing background syncs.
+    pushInventoryToMarketplaces(entries, 'crm').catch((err) =>
+      console.error('❌ Marketplace push failed:', err),
+    )
 
     return {
       orderId,
@@ -1815,34 +1798,78 @@ class OrderService {
         )
       }
 
+      // An order holds stock unless it is CANCELED or RETURN
+      const STOCK_RETURNED_STATUSES: OrderStatus[] = [
+        OrderStatus.CANCELED,
+        OrderStatus.RETURN,
+      ]
+      const wasHoldingStock = !STOCK_RETURNED_STATUSES.includes(
+        currentOrder.status as OrderStatus,
+      )
+      const nextStatus =
+        (updates.status as OrderStatus | undefined) ??
+        (currentOrder.status as OrderStatus)
+      const willHoldStock = !STOCK_RETURNED_STATUSES.includes(nextStatus)
+
       // ══════════════════════════════════════════════════════════════
       // STEP 5: Execute database update
       // ══════════════════════════════════════════════════════════════
-      const updatedOrder = await prisma.orders.update({
-        where: { orderId },
-        data: {
-          ...scalarUpdates,
-          ...(orderItemsUpdate ? { orderItems: orderItemsUpdate } : {}),
+      // Order update and ALL stock changes commit together.
+      const { updatedOrder, entries } = await prisma.$transaction(
+        async (tx) => {
+          const result = await tx.orders.update({
+            where: { orderId },
+            data: {
+              ...scalarUpdates,
+              ...(orderItemsUpdate ? { orderItems: orderItemsUpdate } : {}),
+            },
+            include: { orderItems: true },
+          })
+
+          const allEntries: ProductSyncEntry[] = []
+
+          // Edited quantities only matter while the order holds stock
+          if (wasHoldingStock && itemsDelta.length > 0) {
+            allEntries.push(
+              ...(await syncInventoryAdjustment(itemsDelta, 'crm', tx)),
+            )
+          }
+
+          const orderLines: OrderItemForSync[] = result.orderItems
+            .filter((item) => item.productId)
+            .map((item) => ({
+              productId: item.productId,
+              quantity: item.quantity,
+            }))
+
+          // Holding -> CANCELED/RETURN: give stock back
+          if (wasHoldingStock && !willHoldStock && orderLines.length > 0) {
+            allEntries.push(
+              ...(await syncInventoryAdjustment(
+                orderLines.map((l) => ({ ...l, quantity: -l.quantity })),
+                'crm',
+                tx,
+              )),
+            )
+          }
+
+          // CANCELED/RETURN -> active: take stock again (strict, may throw)
+          if (!wasHoldingStock && willHoldStock && orderLines.length > 0) {
+            allEntries.push(
+              ...(await syncInventoryAdjustment(orderLines, 'crm', tx)),
+            )
+          }
+
+          return { updatedOrder: result, entries: allEntries }
         },
-        include: { orderItems: true },
-      })
+      )
 
       console.log(`✅ Order ${orderId} updated successfully`)
 
-      // ══════════════════════════════════════════════════════════════
-      // STEP 6: Sync inventory if items changed
-      // ══════════════════════════════════════════════════════════════
-      if (itemsDelta.length > 0) {
-        console.log('🔄 Syncing inventory after order item update...')
-        console.log('Inventory deltas:', itemsDelta)
-        try {
-          await syncInventoryAdjustment(itemsDelta, 'crm')
-          console.log('✅ Inventory adjusted successfully after order update')
-        } catch (syncError) {
-          console.error('❌ Failed to adjust inventory:', syncError)
-          // Don't throw - order was updated successfully, sync is secondary
-        }
-      }
+      // After commit: push to marketplaces (no-op while the flag is off)
+      pushInventoryToMarketplaces(entries, 'crm').catch((err) =>
+        console.error('❌ Marketplace push failed:', err),
+      )
 
       // ══════════════════════════════════════════════════════════════
       // STEP 7: Handle status changes
@@ -1912,61 +1939,16 @@ class OrderService {
           .catch((error) => {
             console.error('Failed to decrement client stats:', error)
           })
-        // Restore stock — the product was not actually delivered,
-        // so the deduction made at order creation must be reversed.
-        const itemsToRestore: OrderItemForSync[] = updatedOrder.orderItems
-          .filter((item) => item.productId)
-          .map((item) => ({
-            productId: item.productId,
-            quantity: -item.quantity, // negative = return to stock
-          }))
-
-        if (itemsToRestore.length > 0) {
-          syncInventoryAdjustment(itemsToRestore, 'crm')
-            .then(() =>
-              console.log(
-                `✅ Stock restored after order ${currentOrder.orderNumber || orderId} was moved back from DELIVERED`,
-              ),
-            )
-            .catch((error) =>
-              console.error(
-                `❌ Failed to restore stock on delivery reversal:`,
-                error,
-              ),
-            )
-        }
-
       }
       if (isChangingToFailure) {
         console.log(
           `Order ${currentOrder.orderNumber || orderId} status changed to ${updates.status} (non-delivery cancellation), restoring stock, no client stat changes needed`,
-        )        
-
-        const itemsToRestore: OrderItemForSync[] = updatedOrder.orderItems
-          .filter((item) => item.productId)
-          .map((item) => ({
-            productId: item.productId,
-            quantity: -item.quantity,
-          }))
-
-        if (itemsToRestore.length > 0) {
-          syncInventoryAdjustment(itemsToRestore, 'crm')
-            .then(() =>
-              console.log(
-                `✅ Stock restored after order ${currentOrder.orderNumber || orderId} was ${updates.status}`,
-              ),
-            )
-            .catch((error) =>
-              console.error(
-                `❌ Failed to restore stock on cancellation:`,
-                error,
-              ),
-            )
-        }
+        )
       }
 
       return updatedOrder
     } catch (error: any) {
+      if (error instanceof AppError) throw error
       if (error.code === 'P2025')
         throw ErrorFactory.notFound(`Order ${orderId} not found`)
       throw ErrorFactory.internal('Failed to update order')
@@ -2005,39 +1987,37 @@ class OrderService {
       existing.status as OrderStatus,
     )
 
-    if (shouldRestoreStock) {
-      // Restore stock for all items before deleting.
-      const itemsToRestore: OrderItemForSync[] = existing.orderItems
-        .filter((item) => item.productId)
-        .map((item) => ({
-          productId: item.productId,
-          quantity: -item.quantity, // negative = return to stock
-        }))
+        // Restore stock and delete the order together, or neither
+    const entries = await prisma.$transaction(async (tx) => {
+      let result: ProductSyncEntry[] = []
 
-      if (itemsToRestore.length > 0) {
-        try {
-          await syncInventoryAdjustment(itemsToRestore, 'crm')
-          console.log(
-            `✅ Stock restored for ${itemsToRestore.length} item(s) before deleting order ${orderId}`,
-          )
-        } catch (syncError) {
-          console.error(
-            `❌ Failed to restore stock for order ${orderId}:`,
-            syncError,
-          )
-          // Don't block deletion — log and proceed
+      if (shouldRestoreStock) {
+        const itemsToRestore: OrderItemForSync[] = existing.orderItems
+          .filter((item) => item.productId)
+          .map((item) => ({
+            productId: item.productId,
+            quantity: -item.quantity, // negative = return to stock
+          }))
+
+        if (itemsToRestore.length > 0) {
+          result = await syncInventoryAdjustment(itemsToRestore, 'crm', tx)
         }
+      } else {
+        console.log(
+          `⏭️  Skipping stock restoration for order ${orderId}, status is ${existing.status}`,
+        )
       }
-    } else {
-      console.log(
-        `⏭️  Skipping stock restoration for order ${orderId} — status is ${existing.status}`,
-      )
-    }
 
-    // OrderItems are cascade-deleted via the Prisma schema onDelete: Cascade
-    await prisma.orders.delete({ where: { orderId } })
+      // OrderItems are cascade-deleted via the Prisma schema
+      await tx.orders.delete({ where: { orderId } })
+      return result
+    })
 
     console.log(`🗑️ Order ${orderId} deleted`)
+
+    pushInventoryToMarketplaces(entries, 'crm').catch((err) =>
+      console.error('❌ Marketplace push failed:', err),
+    )
   }
 
   /**

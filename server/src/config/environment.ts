@@ -72,6 +72,9 @@ const envSchema = z.looseObject({
       },
       { error: 'JWT_SECRET cannot be a common/weak secret in production' },
     ),
+
+  // Feature flags
+  MARKETPLACE_PUSH_ENABLED: z.stringbool().default(false),
 })
 
 const envResult = envSchema.safeParse(process.env)
@@ -81,7 +84,7 @@ if (!envResult.success) {
   const errorMessages = [
     ...Object.entries(fieldErrors).flatMap(
       ([key, messages]) =>
-        messages?.map((message) => `${key}: ${message}`) ?? []
+        messages?.map((message) => `${key}: ${message}`) ?? [],
     ),
     ...formErrors,
   ].join('\n')
@@ -176,6 +179,9 @@ export const config = {
       'gmail-token.json',
     ),
   },
+  features: {
+    marketplacePush: env.MARKETPLACE_PUSH_ENABLED,
+  },
 } as const
 
 export const GMAIL_SCOPES = [
@@ -186,4 +192,10 @@ export const GMAIL_SCOPES = [
 // Log successful initialization (only in development)
 if (isDevelopment) {
   console.log('✅ Environment configuration loaded successfully')
+}
+
+if (isProduction && !env.MARKETPLACE_PUSH_ENABLED) {
+  console.warn(
+    '⚠️ MARKETPLACE_PUSH_ENABLED is false: stock changes are NOT pushed to Prom/Rozetka',
+  )
 }

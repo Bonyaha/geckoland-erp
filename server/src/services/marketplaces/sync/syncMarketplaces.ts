@@ -1,17 +1,49 @@
 // server/src/services/marketplaces/sync/syncMarketplaces.ts
 //import cron from 'node-cron'
 
-import prisma from '../../../config/database'
+import prisma, { Prisma } from '../../../config/database'
+import { config } from '../../../config/environment'
+import { ErrorFactory } from '../../../middleware/errorHandler'
 import { fetchPromProductsWithTransformation } from '../../data-fetchers/fetchPromProducts'
 import { fetchRozetkaProducts } from '../../data-fetchers/fetchRozetkaProducts'
-import { RozetkaUpdateParams } from '../rozetkaClient'
 import { normalizeQuantity } from '../../../utils/helpers/normalizeQuantity'
+import productService from '../../products/productService'
 import type {
   ProductSyncEntry,
   SyncStrategy,
 } from '../../../types/marketplaces'
 import { gmailLogger } from '../../../utils/gmailLogger'
 import { settingsService } from '../../settings/settingsService'
+
+const MARKETPLACE_PUSH_ENABLED = config.features.marketplacePush
+
+export const pushInventoryToMarketplaces = async (
+  entries: ProductSyncEntry[],
+  source: 'prom' | 'rozetka' | 'crm',
+): Promise<void> => {
+  if (!MARKETPLACE_PUSH_ENABLED || entries.length === 0) return
+
+  // Later entries are newer; keep one entry per product
+  const unique = [...new Map(entries.map((e) => [e.productId, e])).values()]
+
+  const rozetkaActive = await settingsService.isRozetkaStoreActive()
+
+  // An order that came from Prom must not be pushed back to Prom
+  const target =
+    source === 'prom' ? 'rozetka' : source === 'rozetka' ? 'prom' : 'all'
+
+  await productService.pushProductsToMarketplaces(
+    unique.map((e) => ({
+      productId: e.productId,
+      promId: e.promId ?? null,
+      rozetkaItemId: e.rozetkaItemId ?? null,
+      rozetkaRzItemId: e.rozetkaRzItemId ?? null,
+      updates: { quantity: e.newMasterQuantity },
+    })),
+    target,
+    rozetkaActive,
+  )
+}
 
 /*
  * This function performs a full synchronization of product quantities between the internal database and connected marketplaces (Prom and Rozetka). It updates the internal product records based on the latest data from marketplaces. Marketplaces --> internal DB. Not the other way around!!!
@@ -171,20 +203,13 @@ const updateAllMarketplaceQuantities = async () => {
   console.log('✅ All marketplace quantities update completed')
 }
 
-
 /**
- * Applies a signed inventory adjustment for one or more products, updating
- * the internal database and propagating the change to connected marketplaces
- * (Prom and/or Rozetka) according to the active sync strategy.
+ * Updates the database atomically and returns the products that need a marketplace push. The push *   itself is done by pushInventoryToMarketplaces after the transaction commits.
  *
  * This is a **bidirectional** function — the sign of `quantity` determines
  * the direction of the stock change:
  * - `quantity > 0`  →  **deduct** from stock  (order placed, item added)
  * - `quantity < 0`  →  **return** to stock    (order cancelled/deleted, item removed)
- *
- * Marketplace API updates are currently disabled for safety, but the function
- * still computes required deltas, sets sync flags, and writes updated stock
- * values to the database.
  *
  * @param items   Products to adjust, each with an internal `productId` and a
  *                signed `quantity`.
@@ -227,334 +252,179 @@ export const syncInventoryAdjustment = async (
     /** Positive = deduct from stock.  Negative = return to stock. */
     quantity: number
   }>,
-  source: 'prom' | 'rozetka' | 'crm', // Where the order came from
-) => {
+  source: 'prom' | 'rozetka' | 'crm',
+  db: Prisma.TransactionClient = prisma,
+): Promise<ProductSyncEntry[]> => {
   console.log(
     `Processing order sync for ${orderedProducts.length} products from ${source}`,
   )
 
-// Get active sync strategy to determine how to propagate changes between marketplaces
-  const syncStrategy: SyncStrategy = await settingsService.getSyncStrategy()
-  // Track products that need updates
-  const productsToUpdate = new Map<string, ProductSyncEntry>()
-
-  // Process each ordered product
+  // Merge duplicate productIds so none are silently overwritten
+  const totals = new Map<string, number>()
   for (const { productId, quantity } of orderedProducts) {
-    console.log(
-      `Adjusting inventory for product ${productId}: ${quantity} units`,
-    )
+    totals.set(productId, (totals.get(productId) ?? 0) + quantity)
+  }
 
-    const appProduct = await prisma.products.findUnique({
-      where: { productId: productId },
+  // Always process in the same order, so two concurrent transactions
+  // touching several products cannot deadlock each other
+  const sortedProductIds = [...totals.keys()].sort()
+
+  const entriesNeedingSync: ProductSyncEntry[] = []
+
+  // Get active sync strategy to determine how to propagate changes between marketplaces
+  const syncStrategy: SyncStrategy = await settingsService.getSyncStrategy()
+
+  const strict = source === 'crm' // marketplace orders are never rejected
+
+  for (const productId of sortedProductIds) {
+    const quantity = totals.get(productId) ?? 0
+    if (quantity === 0) continue
+
+    // ATOMIC stock change: the database does the arithmetic.
+    // For a deduction, the WHERE clause refuses to go below zero.
+    const result = await db.products.updateMany({
+      where:
+        quantity > 0
+          ? { productId, stockQuantity: { gte: quantity } }
+          : { productId },
+      data: {
+        stockQuantity:
+          quantity > 0 ? { decrement: quantity } : { increment: -quantity },
+      },
+    })
+
+    if (result.count === 0) {
+      const existing = await db.products.findUnique({
+        where: { productId },
+        select: { name: true, stockQuantity: true },
+      })
+
+      if (!existing) {
+        console.warn(`Product ${productId} not found in database, skipping`)
+        continue
+      }
+
+      if (strict) {
+        throw ErrorFactory.badRequest(
+          `Insufficient stock for "${existing.name}": requested ${quantity}, available ${existing.stockQuantity}`,
+        )
+      }
+
+      console.warn(
+        `⚠️ Oversold "${existing.name}" via ${source}: requested ${quantity}, had ${existing.stockQuantity}. Clamping to 0.`,
+      )
+      await db.products.update({
+        where: { productId },
+        data: { stockQuantity: 0 },
+      })
+    }
+
+    // Read the row back. We hold its lock (inside a transaction),
+    // so nobody else can change it between the update and this read.
+    const product = await db.products.findUniqueOrThrow({
+      where: { productId },
       select: {
-        productId: true,
         stockQuantity: true,
         promQuantity: true,
         rozetkaQuantity: true,
         promId: true,
         rozetkaItemId: true,
-        rozetkaRzItemId: true,
       },
     })
 
-    if (!appProduct) {
-      console.warn(`Product ${productId} not found in database`)
-      continue
-    }
+    const newStock = product.stockQuantity
+    const previousStock = newStock + quantity
+    const delta = -quantity // negative = items sold
 
-    // Calculate quantity delta (negative because items were ordered/sold)
-    const masterQuantityDelta = -quantity
+    const currentPromQuantity = product.promQuantity ?? previousStock
+    const currentRozetkaQuantity = product.rozetkaQuantity ?? previousStock
 
-    const currentPromQuantity =
-      appProduct.promQuantity ?? appProduct.stockQuantity
-    const currentRozetkaQuantity =
-      appProduct.rozetkaQuantity ?? appProduct.stockQuantity
-    gmailLogger.info(
-      `Inventory adjustment for product ${productId}: currentPromQuantity=${currentPromQuantity}, currentRozetkaQuantity=${currentRozetkaQuantity}, masterQuantityDelta=${masterQuantityDelta}`,
-      {
-        productId,
-        currentPromQuantity,
-        currentRozetkaQuantity,
-        masterQuantityDelta,
-      },
-    )
+    let newPromQuantity: number | undefined
+    let newRozetkaQuantity: number | undefined
+    let needsPromSync = false
+    let needsRozetkaSync = false
 
-    // Compute master new quantity once
-    const newMasterQuantity = Math.max(
-      0,
-      appProduct.stockQuantity + masterQuantityDelta,
-    )
-
-    const entry: ProductSyncEntry = {
-      productId: appProduct.productId,
-      // Snapshot of current DB state
-      stockQuantity: appProduct.stockQuantity,
-      promQuantity: appProduct.promQuantity ?? null,
-      rozetkaQuantity: appProduct.rozetkaQuantity ?? null,
-      promId: appProduct.promId ?? undefined,
-      rozetkaItemId: appProduct.rozetkaItemId ?? undefined,
-      rozetkaRzItemId: appProduct.rozetkaRzItemId ?? undefined,
-      masterQuantityDelta,
-      newMasterQuantity,
-      needsPromSync: false,
-      needsRozetkaSync: false,
-      syncStrategy,
-    }
-
-    // Apply the order delta to the source marketplace
     if (source === 'prom') {
-      entry.newPromQuantity = Math.max(
-        0,
-        currentPromQuantity + masterQuantityDelta,
-      )
-
-      console.log(
-        `Prom adjustment: ${currentPromQuantity} -> ${entry.newPromQuantity} (delta ${masterQuantityDelta})`,
-      )
-
-      // For same_quantity strategy, sync to other marketplace
-      if (syncStrategy === 'same_quantity' && appProduct.rozetkaItemId) {
-        entry.needsRozetkaSync = true
-        entry.newRozetkaQuantity = newMasterQuantity
+      newPromQuantity = Math.max(0, currentPromQuantity + delta)
+      if (syncStrategy === 'same_quantity' && product.rozetkaItemId) {
+        needsRozetkaSync = true
+        newRozetkaQuantity = newStock
       }
     } else if (source === 'rozetka') {
-      entry.newRozetkaQuantity = Math.max(
-        0,
-        currentRozetkaQuantity + masterQuantityDelta,
-      )
-
-      console.log(
-        `Rozetka adjustment: ${currentRozetkaQuantity} -> ${entry.newRozetkaQuantity} (delta ${masterQuantityDelta})`,
-      )
-
-      // For same_quantity strategy, sync to other marketplace
-      if (syncStrategy === 'same_quantity' && appProduct.promId) {
-        entry.needsPromSync = true
-        entry.newPromQuantity = newMasterQuantity
+      newRozetkaQuantity = Math.max(0, currentRozetkaQuantity + delta)
+      if (syncStrategy === 'same_quantity' && product.promId) {
+        needsPromSync = true
+        newPromQuantity = newStock
       }
-    } else if (source === 'crm') {
-      // CRM orders: update master quantity and marketplace quantities based on strategy
-      console.log(
-        `CRM adjustment: master quantity ${appProduct.stockQuantity} -> ${newMasterQuantity} (delta ${masterQuantityDelta})`,
-      )
-
-      if (syncStrategy === 'same_quantity') {
-        // If marketplaces were in sync, reduce both by the same amount
-        if (appProduct.promId) {
-          entry.newPromQuantity = newMasterQuantity
-          entry.needsPromSync = true
-        }
-        if (appProduct.rozetkaItemId) {
-          entry.newRozetkaQuantity = newMasterQuantity
-          entry.needsRozetkaSync = true
-        }
-      } else {
-        // Different quantities: keep marketplace quantities unchanged
-        // (CRM order doesn't affect individual marketplace stock levels)
-        entry.newPromQuantity = currentPromQuantity
-        entry.newRozetkaQuantity = currentRozetkaQuantity
-        // Don't sync to marketplaces for different_quantity strategy
-        entry.needsPromSync = false
-        entry.needsRozetkaSync = false
+    } else if (syncStrategy === 'same_quantity') {
+      // source === 'crm'
+      if (product.promId) {
+        needsPromSync = true
+        newPromQuantity = newStock
+      }
+      if (product.rozetkaItemId) {
+        needsRozetkaSync = true
+        newRozetkaQuantity = newStock
       }
     }
+    // source === 'crm' + different_quantity: marketplace quantities are
+    // deliberately left unchanged (only master stock moves).
 
-    productsToUpdate.set(appProduct.productId, entry)
-  }
-
-  console.log(
-    'Products to update after inventory adjustment:',
-    JSON.stringify(Array.from(productsToUpdate), null, 2),
-  )
-
-  // Update database with new quantities
-  for (const [productId, entry] of productsToUpdate) {
-    const updateData: any = {
-      stockQuantity: entry.newMasterQuantity,
-      available: (entry.newMasterQuantity ?? 0) > 0,
+    const data: Prisma.ProductsUpdateInput = {
+      available: newStock > 0,
       lastSynced: new Date(),
     }
-
-    // Update marketplace-specific quantities
-    if (entry.newPromQuantity !== undefined) {
-      updateData.promQuantity = entry.newPromQuantity
-      updateData.lastPromSync = new Date()
+    if (newPromQuantity !== undefined) {
+      data.promQuantity = newPromQuantity
+      data.lastPromSync = new Date()
+    }
+    if (newRozetkaQuantity !== undefined) {
+      data.rozetkaQuantity = newRozetkaQuantity
+      data.lastRozetkaSync = new Date()
+    }
+    if (MARKETPLACE_PUSH_ENABLED && (needsPromSync || needsRozetkaSync)) {
+      if (needsPromSync) data.needsPromSync = true
+      if (needsRozetkaSync) data.needsRozetkaSync = true
+      data.needsSync = true
     }
 
-    if (entry.newRozetkaQuantity !== undefined) {
-      updateData.rozetkaQuantity = entry.newRozetkaQuantity
-      updateData.lastRozetkaSync = new Date()
-    }
+    await db.products.update({ where: { productId }, data })
 
-    // Set sync flags
-    updateData.needsPromSync = entry.needsPromSync
-    updateData.needsRozetkaSync = entry.needsRozetkaSync
-    updateData.needsSync = entry.needsPromSync || entry.needsRozetkaSync
-
-    console.log(`Updating product ${productId}:`, updateData)
-
-    await prisma.products.update({
-      where: { productId: productId },
-      data: updateData,
-    })
-  }
-
-  // Collect products that require an outbound marketplace API call
-  const productsNeedingSync = Array.from(productsToUpdate.values()).filter(
-    (entry) => entry.needsPromSync || entry.needsRozetkaSync,
-  )
-
-  console.log(
-    `Found ${productsNeedingSync.length} products needing marketplace sync`,
-  )
-
-  gmailLogger.info(
-    `Inventory adjustment from ${source}: ${productsNeedingSync.length} products need marketplace updates`,
-    { products: productsNeedingSync },
-  )
-  /******************************************************************** */
-  /* For now I disabled updating marketplaces until I am 100% sure everything works correctly */
-  /********************************************************************* */
-
-  if (productsNeedingSync.length === 0) {
-    console.log('No marketplace sync needed')
-    return
-  }
-
-  // Prepare batch updates
-  const promUpdates: Array<{ productId: string; quantity: number }> = []
-  const rozetkaUpdates: Array<{
-    productId: string
-    updates: RozetkaUpdateParams
-  }> = []
-
-  // Check Rozetka store status before preparing updates, so we don't prepare updates that won't be sent
-  const rozetkaActive = await settingsService.isRozetkaStoreActive()
-
-  for (const entry of productsNeedingSync) {
-
-    // Collect Prom updates
-    if (
-      entry.needsPromSync &&
-      entry.promId &&
-      entry.newPromQuantity !== undefined
-    ) {
-      console.log(
-        `Preparing Prom sync for product ${entry.productId} with quantity ${entry.newPromQuantity}`,
-      )
-      promUpdates.push({
-        productId: entry.promId,
-        quantity: entry.newPromQuantity,
-      })
-    }
-
-    // Collect Rozetka updates(only if store is active)
-    if (
-      entry.needsRozetkaSync &&
-      entry.rozetkaItemId &&
-      entry.newRozetkaQuantity !== undefined
-    ) {
-      if (!rozetkaActive) {
-        console.log(
-          `Skipping Rozetka sync for product ${entry.productId} - store is paused`,
-        )
-        continue
-      }
-      /*  console.log(
-        `Preparing Rozetka sync for product ${entry.productId} with quantity ${entry.newRozetkaQuantity}`,
-      ) */
-      rozetkaUpdates.push({
-        productId: entry.rozetkaItemId,
-        updates: { quantity: entry.newRozetkaQuantity },
-      })
-    }
-  }
-
-  // Execute batch updates
-  const syncPromises: Promise<any>[] = []
-
-  if (promUpdates.length > 0) {
     console.log(
-      `🚀 Batch updating ${promUpdates.length} Prom products after order`,
+      `Product ${productId}: stock ${previousStock} -> ${newStock} (source: ${source}, strategy: ${syncStrategy})`,
     )
+
+    if (needsPromSync || needsRozetkaSync) {
+      entriesNeedingSync.push({
+        productId,
+        stockQuantity: newStock,
+        promQuantity: newPromQuantity ?? product.promQuantity,
+        rozetkaQuantity: newRozetkaQuantity ?? product.rozetkaQuantity,
+        promId: product.promId ?? undefined,
+        rozetkaItemId: product.rozetkaItemId ?? undefined,
+        masterQuantityDelta: delta,
+        newMasterQuantity: newStock,
+        newPromQuantity,
+        newRozetkaQuantity,
+        needsPromSync,
+        needsRozetkaSync,
+        syncStrategy,
+      })
+    }
+  }
+
+  if (entriesNeedingSync.length > 0) {
     gmailLogger.info(
-      `Preparing to push ${promUpdates.length} Prom product(s) after inventory adjustment from ${source}`,
-      promUpdates,
-    )
-    // If you have updateMultiplePromProducts, use it here
-    // syncPromises.push(updateMultiplePromProducts(promUpdates))
-
-    // Otherwise, use individual updates
-    /* for (const { productId, quantity } of promUpdates) {
-      syncPromises.push(updatePromProduct(productId, { quantity }))
-    } */
-  }
-
-  // Batch update Rozetka products
-  if (rozetkaUpdates.length > 0) {
-    console.log(
-      `🚀 Batch updating ${rozetkaUpdates.length} Rozetka products after order`,
-    )
-    gmailLogger.info(
-      `Preparing to push ${rozetkaUpdates.length} Rozetka product(s) after inventory adjustment from ${source}`,
-      rozetkaUpdates,
-    )
-    //syncPromises.push(updateMultipleRozetkaProducts(rozetkaUpdates))
-  }
-
-  // Execute all updates
-  if (syncPromises.length > 0) {
-    try {
-      //await Promise.all(syncPromises)
-      console.log('✅ All order-based sync updates completed successfully')
-    } catch (error) {
-      console.error('❌ Some order-based sync updates failed:', error)
-      throw error
-    }
-  }
-
-  // Clear sync flags for products that were processed
-  const productIds = productsNeedingSync.map((entry) => entry.productId)
-
-  if (productIds.length > 0) {
-    // Always clear Prom sync flags for products that were processed
-    await prisma.products.updateMany({
-      where: {
-        productId: { in: productIds },
-      },
-      data: {
-        needsPromSync: false,
-      },
-    })
-
-    // Only clear Rozetka sync flags if store was active
-    if (rozetkaActive) {
-      await prisma.products.updateMany({
-        where: {
-          productId: { in: productIds },
-        },
-        data: {
-          needsRozetkaSync: false,
-        },
-      })
-    }
-
-    // Clear needsSync if both flags are now false
-    await prisma.products.updateMany({
-      where: {
-        productId: { in: productIds },
-        needsPromSync: false,
-        needsRozetkaSync: false,
-      },
-      data: {
-        needsSync: false,
-      },
-    })
-
-    console.log(
-      `✅ Cleared sync flags for ${productIds.length} products after order sync`,
+      `Inventory adjustment from ${source}: ${entriesNeedingSync.length} product(s) need marketplace updates`,
+      { products: entriesNeedingSync },
     )
   }
+
+  // IMPORTANT: marketplace API pushes are NOT done here. External HTTP calls
+  // must never run inside a database transaction. When you re-enable pushes,
+  // the caller should do them AFTER the transaction commits, using the
+  // returned entries.
+  return entriesNeedingSync
 
   console.log(`🎉 Inventory adjustment sync completed for ${source}`)
 }
