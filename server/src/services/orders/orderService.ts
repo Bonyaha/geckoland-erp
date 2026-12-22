@@ -1215,6 +1215,24 @@ class OrderService {
           await this.createOrderFromProm(promOrder)
           created++
         } catch (error: any) {
+          // A parallel run imported the same order between our check and our insert.
+          // The whole transaction (order + stock deduction) was rolled back, so skipping is safe.
+          if (error?.code === 'P2002') {
+            const alreadyImported = await prisma.orders.findFirst({
+              where: {
+                externalOrderId: promOrder.id.toString(),
+                source: Source.prom,
+              },
+              select: { orderId: true },
+            })
+            if (alreadyImported) {
+              console.log(
+                `Order ${promOrder.id} was imported by a parallel run. Skipping.`,
+              )
+              skipped++
+              continue
+            }
+          }
           // Preserve known errors but don’t stop the loop
           if (error instanceof AppError) {
             console.error(
@@ -1277,6 +1295,22 @@ class OrderService {
           await this.createOrderFromRozetka(rozetkaOrder)
           created++
         } catch (error: any) {
+          if (error?.code === 'P2002') {
+            const alreadyImported = await prisma.orders.findFirst({
+              where: {
+                externalOrderId: rozetkaOrder.id.toString(),
+                source: Source.rozetka,
+              },
+              select: { orderId: true },
+            })
+            if (alreadyImported) {
+              console.log(
+                `Order ${rozetkaOrder.id} was imported by a parallel run. Skipping.`,
+              )
+              skipped++
+              continue
+            }
+          }
           if (error instanceof AppError) {
             console.error(
               `Skipped Rozetka order ${rozetkaOrder.id} due to AppError:`,

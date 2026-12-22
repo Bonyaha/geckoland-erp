@@ -163,6 +163,7 @@ model Orders {
   orderItems              OrderItems[]
   client                  Clients?        @relation(fields: [clientId], references: [clientId])
   sales                   Sales[]
+  @@unique([source, externalOrderId])
 }
 
 model OrderItems {
